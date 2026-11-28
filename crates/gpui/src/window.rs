@@ -1081,6 +1081,7 @@ pub(crate) struct PaintIndex {
     mouse_listeners_index: usize,
     input_handlers_index: usize,
     cursor_styles_index: usize,
+    window_control_hitboxes_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
@@ -4303,6 +4304,7 @@ impl Window {
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
+            window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
@@ -4321,6 +4323,15 @@ impl Window {
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
                 [range.start.cursor_styles_index..range.end.cursor_styles_index]
+                .iter()
+                .cloned(),
+        );
+        // The platform asks the frame on screen where the window's buttons and
+        // drag areas are. Their hitboxes come back with the same ids in
+        // `reuse_prepaint`, so the areas still point at them.
+        self.next_frame.window_control_hitboxes.extend(
+            self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
+                ..range.end.window_control_hitboxes_index]
                 .iter()
                 .cloned(),
         );
@@ -10521,6 +10532,72 @@ mod tests {
         assert_eq!(
             cursor_observer.test_platform().cursor_style(),
             CursorStyle::IBeam
+        );
+    }
+
+    #[gpui::test]
+    fn test_cached_view_keeps_window_control_areas(cx: &mut TestAppContext) {
+        struct Root {
+            bar: crate::Entity<TitleBar>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.bar
+                    .clone()
+                    .cached(crate::StyleRefinement::default().size(px(100.)))
+            }
+        }
+
+        struct TitleBar {
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for TitleBar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div()
+                    .size_full()
+                    .window_control_area(crate::WindowControlArea::Max)
+            }
+        }
+
+        fn areas(window: &Window) -> Vec<crate::WindowControlArea> {
+            window
+                .rendered_frame
+                .window_control_hitboxes
+                .iter()
+                .map(|(area, _)| *area)
+                .collect()
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let renders = renders.clone();
+            |_, cx| Root {
+                bar: cx.new(|_| TitleBar { renders }),
+            }
+        });
+
+        let update_result = cx.update_window(window.into(), |_, window, cx| {
+            // A refresh draws the view anew instead of reusing its drawing.
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let drawn = renders.get();
+            assert_eq!(areas(window), [crate::WindowControlArea::Max]);
+
+            // Nothing changed, so this frame reuses the view's last drawing.
+            window.draw(cx).clear(cx);
+            assert_eq!(renders.get(), drawn, "the cached view was not reused");
+            assert_eq!(
+                areas(window),
+                [crate::WindowControlArea::Max],
+                "a reused cached view lost its window control areas"
+            );
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to draw the window: {update_result:?}"
         );
     }
 }
